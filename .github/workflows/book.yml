@@ -1,0 +1,58 @@
+name: book
+
+on:
+  schedule:
+    # Every 30 min. GitHub often starts scheduled runs 5-30 min late, so each run looks
+    # 65 min ahead and waits for the exact second itself; every opening gets ~2 chances.
+    - cron: '5,35 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'plan = show next openings, dry-run = everything but the booking, run = real'
+        type: choice
+        options: [plan, dry-run, run]
+        default: plan
+
+# One run at a time: a queued run starts after the current one and sees what is already booked.
+concurrency:
+  group: booker
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  book:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Book
+        env:
+          MAMMA_EMAIL: ${{ secrets.MAMMA_EMAIL }}
+          MAMMA_PASSWORD: ${{ secrets.MAMMA_PASSWORD }}
+          PAPA_EMAIL: ${{ secrets.PAPA_EMAIL }}
+          PAPA_PASSWORD: ${{ secrets.PAPA_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_IDS }}
+        run: |
+          case "${{ inputs.mode || 'run' }}" in
+            plan) node src/booker.mjs --plan ;;
+            dry-run) node src/booker.mjs --dry-run ;;
+            *) node src/booker.mjs ;;
+          esac
+
+      - name: Save results
+        if: always()
+        run: |
+          git diff --quiet -- status.json && exit 0
+          git config user.name "gym-booker"
+          git config user.email "gym-booker@users.noreply.github.com"
+          git add status.json
+          git commit -m "status: booking results"
+          git pull --rebase && git push

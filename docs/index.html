@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prenotazioni palestra</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1f; --muted:#6b6b70; --line:#e3e1dc; --accent:#c8102e; --ok:#1f7a3a; --bad:#b3261e; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:760px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  p.sub { color:var(--muted); margin:0 0 20px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  label { font-size:13px; color:var(--muted); display:block; margin-bottom:4px; }
+  input, select { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); }
+  input[type=checkbox] { width:18px; height:18px; accent-color:var(--accent); }
+  button { font:inherit; padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button.link { border:none; background:none; color:var(--bad); padding:4px 6px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .row { display:grid; grid-template-columns:28px 120px 130px 1fr auto auto; gap:8px; align-items:center; padding:8px 0; border-top:1px solid var(--line); }
+  .row:first-of-type { border-top:none; }
+  .who { display:flex; gap:10px; white-space:nowrap; }
+  .who label { display:flex; gap:4px; align-items:center; margin:0; color:var(--ink); font-size:14px; }
+  .actions { display:flex; gap:8px; justify-content:space-between; align-items:center; margin-top:12px; flex-wrap:wrap; }
+  #msg { font-size:14px; color:var(--muted); }
+  #msg.err { color:var(--bad); } #msg.ok { color:var(--ok); }
+  ul.results { list-style:none; margin:0; padding:0; }
+  ul.results li { padding:8px 0; border-top:1px solid var(--line); font-size:14px; }
+  ul.results li:first-child { border-top:none; }
+  ul.results time { color:var(--muted); font-size:12px; display:block; }
+  .hint { font-size:13px; color:var(--muted); margin-top:8px; }
+  @media (max-width:600px) { .row { grid-template-columns:28px 1fr 120px auto; } .row .act { grid-column:2 / -1; } .row .who { grid-column:2 / 4; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Prenotazioni palestra</h1>
+  <p class="sub">Quali lezioni prenotare ogni settimana. Il bot prenota appena si apre la finestra.</p>
+
+  <section id="setup" hidden>
+    <h2>Collegamento a GitHub (solo la prima volta)</h2>
+    <div class="grid">
+      <div><label for="repo">Repository (utente/nome)</label><input id="repo" placeholder="utente/gym-booker" style="width:100%"></div>
+      <div><label for="tok">Token GitHub</label><input id="tok" type="password" placeholder="github_pat_…" style="width:100%"></div>
+    </div>
+    <p class="hint">Il token resta solo in questo browser. Serve un "fine-grained token" con permesso <b>Contents: Read and write</b> su questo repository.</p>
+    <div class="actions"><span></span><button class="primary" id="connect">Collega</button></div>
+  </section>
+
+  <section id="classes" hidden>
+    <h2>Lezioni settimanali</h2>
+    <div id="rows"></div>
+    <div class="actions">
+      <button id="add">+ Aggiungi lezione</button>
+    </div>
+  </section>
+
+  <section id="settings" hidden>
+    <h2>Impostazioni</h2>
+    <div class="grid">
+      <div><label for="daysBefore">Giorni di anticipo apertura</label><input id="daysBefore" type="number" min="1" max="60" style="width:100px"></div>
+      <div><label for="maxShift">Orario più vicino: max scarto (minuti)</label><input id="maxShift" type="number" min="0" max="600" step="15" style="width:100px"></div>
+    </div>
+    <p class="hint">bsport comunica l'orario esatto di apertura di ogni lezione e il bot usa quello. I giorni di anticipo servono solo se bsport non lo indica.
+      Se l'orario scelto non esiste quel giorno, il bot prende la lezione più vicina entro lo scarto massimo; se non c'è nessuna lezione, non fa nulla.</p>
+  </section>
+
+  <div class="actions" id="saveBar" hidden>
+    <span id="msg"></span>
+    <button class="primary" id="save">Salva</button>
+  </div>
+
+  <section id="status" hidden style="margin-top:16px">
+    <h2>Ultimi risultati</h2>
+    <ul class="results" id="results"></ul>
+  </section>
+
+  <p class="hint"><a href="#" id="logout">Cambia repository / token</a></p>
+</main>
+
+<datalist id="activities">
+  <option value="ALLENAMENTO FUNZIONALE"><option value="Funzionale-pugilato"><option value="yoga"><option value="HOT SCULPT PILATES">
+</datalist>
+
+<script>
+const DAYS = [['mon','Lunedì'],['tue','Martedì'],['wed','Mercoledì'],['thu','Giovedì'],['fri','Venerdì'],['sat','Sabato'],['sun','Domenica']];
+const $ = (id) => document.getElementById(id);
+let repo = localStorage.getItem('gb.repo') || '';
+let token = localStorage.getItem('gb.token') || '';
+let config = null, sha = null;
+
+function b64decode(s) { return new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g, '')), c => c.charCodeAt(0))); }
+function b64encode(s) { let bin = ''; new TextEncoder().encode(s).forEach(b => bin += String.fromCharCode(b)); return btoa(bin); }
+
+async function gh(path, opts = {}) {
+  const r = await fetch(`https://api.github.com/repos/${repo}/contents/${path}`, {
+    ...opts,
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', ...(opts.headers || {}) },
+    cache: 'no-store',
+  });
+  if (!r.ok) throw new Error(`GitHub ${r.status}: ${(await r.json().catch(() => ({}))).message || ''}`);
+  return r.json();
+}
+
+function msg(text, cls = '') { const m = $('msg'); m.textContent = text; m.className = cls; }
+
+function rowEl(c, i) {
+  const el = document.createElement('div');
+  el.className = 'row';
+  const who = Object.entries(config.accounts).map(([k, name]) =>
+    `<label><input type="checkbox" data-who="${k}" ${c.who?.includes(k) ? 'checked' : ''}>${name}</label>`).join('');
+  el.innerHTML = `
+    <input type="checkbox" title="Attiva" data-f="enabled" ${c.enabled !== false ? 'checked' : ''}>
+    <select data-f="day">${DAYS.map(([v, l]) => `<option value="${v}" ${c.day === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <input type="time" data-f="time" value="${c.time || '20:00'}" step="900">
+    <input class="act" data-f="activity" list="activities" value="${(c.activity || '').replace(/"/g, '&quot;')}" placeholder="qualsiasi attività">
+    <div class="who">${who}</div>
+    <button class="link" title="Elimina" data-del="${i}">✕</button>`;
+  return el;
+}
+
+function render() {
+  const rows = $('rows'); rows.innerHTML = '';
+  config.classes.forEach((c, i) => rows.appendChild(rowEl(c, i)));
+  $('daysBefore').value = config.daysBefore ?? 14;
+  $('maxShift').value = config.maxShiftMinutes ?? 120;
+}
+
+function collect() {
+  config.classes = [...document.querySelectorAll('#rows .row')].map(el => ({
+    enabled: el.querySelector('[data-f=enabled]').checked,
+    day: el.querySelector('[data-f=day]').value,
+    time: el.querySelector('[data-f=time]').value,
+    activity: el.querySelector('[data-f=activity]').value.trim(),
+    who: [...el.querySelectorAll('[data-who]')].filter(x => x.checked).map(x => x.dataset.who),
+  }));
+  config.daysBefore = Number($('daysBefore').value) || 14;
+  config.maxShiftMinutes = Number($('maxShift').value) || 0;
+}
+
+function renderStatus(st) {
+  const ul = $('results'); ul.innerHTML = '';
+  const res = st.results || [];
+  if (!res.length) { ul.innerHTML = '<li>Ancora nessun risultato.</li>'; return; }
+  for (const r of res.slice(0, 20)) {
+    const li = document.createElement('li');
+    const t = new Date(r.when).toLocaleString('it-IT', { timeZone: 'Europe/Rome', dateStyle: 'short', timeStyle: 'medium' });
+    li.innerHTML = `<time>${t}</time>`;
+    li.appendChild(document.createTextNode(r.message));
+    ul.appendChild(li);
+  }
+}
+
+async function load() {
+  ['classes', 'settings', 'saveBar', 'status'].forEach(id => $(id).hidden = false);
+  $('setup').hidden = true;
+  msg('Caricamento…');
+  try {
+    const f = await gh('config.json');
+    sha = f.sha; config = JSON.parse(b64decode(f.content));
+    render(); msg('');
+    gh('status.json').then(s => renderStatus(JSON.parse(b64decode(s.content)))).catch(() => {});
+  } catch (e) {
+    msg(e.message, 'err');
+    $('setup').hidden = false;
+  }
+}
+
+$('connect').onclick = () => {
+  repo = $('repo').value.trim(); token = $('tok').value.trim();
+  localStorage.setItem('gb.repo', repo); localStorage.setItem('gb.token', token);
+  load();
+};
+$('logout').onclick = (e) => { e.preventDefault(); localStorage.removeItem('gb.token'); $('repo').value = repo; $('setup').hidden = false; };
+$('add').onclick = () => { collect(); config.classes.push({ enabled: true, day: 'mon', time: '20:00', activity: 'ALLENAMENTO FUNZIONALE', who: Object.keys(config.accounts) }); render(); };
+$('rows').onclick = (e) => { const i = e.target.dataset?.del; if (i !== undefined) { collect(); config.classes.splice(Number(i), 1); render(); } };
+$('save').onclick = async () => {
+  collect();
+  const bad = config.classes.find(c => !c.time || !c.who.length);
+  if (bad) return msg('Ogni lezione ha bisogno di un orario e di almeno una persona.', 'err');
+  msg('Salvataggio…');
+  try {
+    const r = await gh('config.json', { method: 'PUT', body: JSON.stringify({
+      message: 'config: aggiornato dalla pagina', sha,
+      content: b64encode(JSON.stringify(config, null, 2) + '\n'),
+    }) });
+    sha = r.content.sha;
+    msg('Salvato ✓ Vale dalla prossima esecuzione del bot.', 'ok');
+  } catch (e) { msg(e.message, 'err'); }
+};
+
+if (repo && token) load(); else { $('setup').hidden = false; $('repo').value = repo; }
+</script>
+</body>
+</html>

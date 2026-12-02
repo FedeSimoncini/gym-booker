@@ -1,0 +1,42 @@
+{
+  "companyId": 1871,
+  "daysBefore": 14,
+  "maxShiftMinutes": 120,
+  "lookaheadMinutes": 65,
+  "accounts": {
+    "mamma": "Laura",
+    "papa": "Antonio"
+  },
+  "classes": [
+    {
+      "enabled": true,
+      "day": "tue",
+      "time": "20:00",
+      "activity": "ALLENAMENTO FUNZIONALE",
+      "who": [
+        "mamma",
+        "papa"
+      ]
+    },
+    {
+      "enabled": true,
+      "day": "thu",
+      "time": "20:00",
+      "activity": "ALLENAMENTO FUNZIONALE",
+      "who": [
+        "mamma",
+        "papa"
+      ]
+    },
+    {
+      "enabled": true,
+      "day": "sat",
+      "time": "10:30",
+      "activity": "ALLENAMENTO FUNZIONALE",
+      "who": [
+        "mamma",
+        "papa"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "gym-booker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Books bsport gym classes the moment their booking window opens",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "run": "node src/booker.mjs",
+    "dry": "node src/booker.mjs --dry-run",
+    "plan": "node src/booker.mjs --plan"
+  }
+}
