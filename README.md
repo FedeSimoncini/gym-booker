@@ -28,6 +28,9 @@ node src/booker.mjs              # real run
 node src/booker.mjs --test <offerId> --account mamma   # book an open class now, then cancel it
 ```
 Credentials come from `.env` (see `.env.example`) locally, and from repository secrets on GitHub.
+The schedule (`config.json`) and the results (`status.json`) live in the private repo
+`FedeSimoncini/gym-booker-config`, checked out into `cfg/` (locally: `git clone … cfg`).
+`--probe` fires real requests with real timing at a class whose window is >20 min away, so it can't book.
 
 ## Setup on GitHub
 
@@ -36,8 +39,10 @@ Credentials come from `.env` (see `.env.example`) locally, and from repository s
 2. **Settings → Secrets and variables → Actions** → add `MAMMA_EMAIL`, `MAMMA_PASSWORD`, `PAPA_EMAIL`,
    `PAPA_PASSWORD`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_IDS`.
 3. **Settings → Pages** → Source: *Deploy from a branch*, branch `main`, folder `/docs`.
-4. Create a fine-grained token (GitHub → Settings → Developer settings → Fine-grained tokens) limited to this
-   repository with **Contents: Read and write**; paste it once in the config page.
+4. Create a fine-grained token limited to **gym-booker-config only** with **Contents: Read and write**. Store it as
+   the `CONFIG_TOKEN` secret, and open the page once as `https://fedesimoncini.github.io/gym-booker/#k=<token>`
+   (the page saves the key and removes it from the address bar). Because the token only reaches the private config
+   repo, a leaked link can change the schedule but never the code that holds the passwords.
 5. **Actions → book → Run workflow → plan** to check that everything works.
 
 ## Telegram

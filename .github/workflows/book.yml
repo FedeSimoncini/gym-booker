@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'plan = show next openings, dry-run = everything but the booking, run = real'
+        description: 'plan = show next openings, dry-run = no booking requests, probe = timing test that cannot book, run = real'
         type: choice
-        options: [plan, dry-run, run]
+        options: [plan, dry-run, probe, run]
         default: plan
 
 # One run at a time: a queued run starts after the current one and sees what is already booked.
@@ -28,6 +28,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # schedule + results live in a private repo, so the config page's key can't touch this code
+      - uses: actions/checkout@v4
+        with:
+          repository: FedeSimoncini/gym-booker-config
+          token: ${{ secrets.CONFIG_TOKEN }}
+          path: cfg
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -44,11 +51,13 @@ jobs:
           case "${{ inputs.mode || 'run' }}" in
             plan) node src/booker.mjs --plan ;;
             dry-run) node src/booker.mjs --dry-run ;;
+            probe) node src/booker.mjs --probe --account papa ;;
             *) node src/booker.mjs ;;
           esac
 
       - name: Save results
         if: always()
+        working-directory: cfg
         run: |
           git diff --quiet -- status.json && exit 0
           git config user.name "gym-booker"
@@ -56,3 +65,14 @@ jobs:
           git add status.json
           git commit -m "status: booking results"
           git pull --rebase && git push
+
+      # GitHub pauses scheduled workflows after 60 days without commits in this repo
+      - name: Keep alive
+        if: always()
+        run: |
+          last=$(git log -1 --format=%ct)
+          [ $(( $(date +%s) - last )) -lt $(( 30 * 86400 )) ] && exit 0
+          git config user.name "gym-booker"
+          git config user.email "gym-booker@users.noreply.github.com"
+          git commit --allow-empty -m "keepalive"
+          git push

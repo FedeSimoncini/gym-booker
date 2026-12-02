@@ -88,7 +88,12 @@
 <script>
 const DAYS = [['mon','Lunedì'],['tue','Martedì'],['wed','Mercoledì'],['thu','Giovedì'],['fri','Venerdì'],['sat','Sabato'],['sun','Domenica']];
 const $ = (id) => document.getElementById(id);
-let repo = localStorage.getItem('gb.repo') || '';
+const DEFAULT_REPO = 'FedeSimoncini/gym-booker-config';
+// A personal link carries the key after '#k=': it is saved in this browser and removed from the address bar.
+// (The part after '#' is never sent to any server.)
+const fromLink = new URLSearchParams(location.hash.slice(1)).get('k');
+if (fromLink) { localStorage.setItem('gb.token', fromLink); localStorage.setItem('gb.repo', DEFAULT_REPO); history.replaceState(null, '', location.pathname); }
+let repo = localStorage.getItem('gb.repo') || DEFAULT_REPO;
 let token = localStorage.getItem('gb.token') || '';
 let config = null, sha = null;
 

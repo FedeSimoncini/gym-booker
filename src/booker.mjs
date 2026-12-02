@@ -19,7 +19,9 @@ const args = process.argv.slice(2);
 const flag = (n) => args.includes(n);
 const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
 
-const config = JSON.parse(fs.readFileSync(process.env.CONFIG_FILE || path.join(ROOT, 'config.json'), 'utf8'));
+// Schedule and results live in the private gym-booker-config repo, checked out into ./cfg
+const CONFIG_FILE = process.env.CONFIG_FILE || path.join(ROOT, 'cfg', 'config.json');
+const config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
 const COMPANY = config.companyId ?? 1871;
 const DAYS_BEFORE = Number(config.daysBefore ?? 14);
 const MAX_SHIFT = Number(config.maxShiftMinutes ?? 120);
@@ -27,6 +29,7 @@ const LOOKAHEAD_MIN = Number(process.env.LOOKAHEAD_MIN ?? config.lookaheadMinute
 const LATE_GRACE_MIN = 10;      // a run that starts a bit after the opening still tries
 const FIRE_EARLY_MS = 400;      // start firing this long before the opening (early tries are harmless)
 const FIRE_FOR_MS = 25_000;     // keep trying this long after the opening
+const EARLY_MARGIN_MS = 1500;   // answers to requests sent before opening + this never count as failures (clock error, late opening)
 const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 const DAY_IT = { sun: 'domenica', mon: 'lunedì', tue: 'martedì', wed: 'mercoledì', thu: 'giovedì', fri: 'venerdì', sat: 'sabato' };
 
@@ -99,7 +102,7 @@ function buildTargets(offers, fromDate, toDate) {
 }
 
 // ---------------------------------------------------------------- status file (shown in the UI)
-const STATUS_FILE = path.join(ROOT, 'status.json');
+const STATUS_FILE = process.env.STATUS_FILE || path.join(path.dirname(CONFIG_FILE), 'status.json');
 function loadStatus() {
   try { return JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8')); } catch { return { results: [] }; }
 }
@@ -125,9 +128,9 @@ function heartbeatIfStale() {
  * Hammers user_registration for one account around the opening time, moving on to the next
  * candidate when a class turns out to be full. Returns { offer, attempts } or { error, attempts }.
  */
-async function fire(client, acct, candidates, packId, openAtServerMs, offsetMs, dryRun) {
+async function fire(client, acct, candidates, packId, openAtServerMs, offsetMs, dryRun, { forMs = FIRE_FOR_MS, stats = null } = {}) {
   const serverNow = () => Date.now() + offsetMs;
-  const end = openAtServerMs + FIRE_FOR_MS;
+  const end = openAtServerMs + forMs;
   let idx = 0;
   let done = null;
   let attempts = 0;
@@ -141,12 +144,17 @@ async function fire(client, acct, candidates, packId, openAtServerMs, offsetMs, 
     attempts++; inFlight++;
     try {
       if (dryRun) { await sleep(150); return; }
+      const sentAfterOpen = serverNow() - openAtServerMs;
       const r = await client.register(offer.id, packId);
+      stats?.push({ sentAfterOpen, ms: r.ms, codes: r.errorCodes, locked: !!r.locked, booked: r.booked });
       if (r.locked) { locked++; return; }
       if (r.booked || r.errorCodes.includes(ERR_ALREADY_BOOKED)) {
         done ??= { offer, attempts, at: new Date(serverNow()).toISOString(), ms: r.ms, afterOpenMs: serverNow() - openAtServerMs };
         return;
       }
+      // Before the opening bsport says "no" with different codes (2020, or 1 with a pack that starts
+      // later), so answers to early requests never count as failures.
+      if (sentAfterOpen < EARLY_MARGIN_MS) return;
       for (const c of r.errorCodes) {
         if (c === ERR_NOT_OPEN_YET) continue;
         const m = codesSeen.get(offer.id) || {};
@@ -265,6 +273,7 @@ async function main() {
   const scout = new Bsport({ companyId: COMPANY, label: 'scout' });
   await scout.login(scoutAcct.email, scoutAcct.password);
 
+  if (flag('--probe')) return probe(accounts[opt('--account') || 'papa']);
   if (opt('--test')) return testBook(Number(opt('--test')), accounts[opt('--account') || 'mamma']);
 
   const today = romeToday();
@@ -318,6 +327,44 @@ async function main() {
   for (const g of [...groups.values()].sort((a, b) => a.openAt - b.openAt)) {
     await handleOpening(g, accounts, flag('--dry-run'));
   }
+}
+
+/**
+ * Accuracy test that cannot book: fires real booking requests, with the real timing, at a class whose
+ * window is still >20 min from opening, pretending it opens in 60 s. bsport answers "not open yet" (2020).
+ */
+async function probe(acct) {
+  if (!acct) throw new Error('unknown --account');
+  const c = new Bsport({ companyId: COMPANY, label: acct.key });
+  await c.login(acct.email, acct.password);
+  const today = romeToday();
+  const offers = await c.offers(addDays(today, 15), addDays(today, 20));
+  const safe = offers.filter(o => o.booking_window_status === 'not_yet_open' && openingMs(o) > Date.now() + 20 * 60_000)
+    .sort((a, b) => openingMs(b) - openingMs(a));
+  const o = safe[0];
+  if (!o) throw new Error('no class safely far from its opening');
+  const packs = await c.compatiblePacks(o);
+  log(`probe target: ${prettyOffer(o)} (really opens ${new Date(openingMs(o)).toISOString()})`);
+  const fakeOpen = Date.now() + 60_000;
+  await sleep(fakeOpen - Date.now() - 20_000);
+  const clk = await c.clockOffsetMs();
+  log(`clock: server - runner = ${clk.offsetMs} ms, rtt ${clk.rttMs} ms`);
+  const stats = [];
+  // fakeOpen is in local time; convert it to server time like a real opening would be
+  const res = await fire(c, acct, [o], packs[0]?.id, fakeOpen + clk.offsetMs, clk.offsetMs, false, { forMs: 1000, stats });
+  if (res.offer) {
+    const b = (await c.myUpcomingBookings()).find(x => x.offer === o.id);
+    if (b) await c.cancelBooking(b.id);
+    log('!!! UNEXPECTED: the class got booked; cancelled it:', !!b);
+  }
+  const lat = stats.filter(x => !x.locked).map(x => x.ms).sort((a, b) => a - b);
+  const codes = [...new Set(stats.flatMap(x => x.codes))];
+  log(`first request sent ${stats[0]?.sentAfterOpen} ms vs opening (planned -${FIRE_EARLY_MS})`);
+  log(`requests in the first second after opening: ${stats.filter(x => x.sentAfterOpen >= 0 && x.sentAfterOpen < 1000).length}`);
+  log(`answer time: min ${lat[0]} / median ${lat[Math.floor(lat.length / 2)]} / max ${lat.at(-1)} ms; locked ${stats.filter(x => x.locked).length}; codes ${JSON.stringify(codes)}`);
+  const gaveUp = !res.offer && res.error && stats.at(-1)?.sentAfterOpen < 900;
+  log(!res.offer && !gaveUp && codes.every(x => x === ERR_NOT_OPEN_YET || x === 1)
+    ? 'PROBE OK: kept firing through the whole window, nothing booked' : 'PROBE: check the lines above');
 }
 
 async function testBook(offerId, acct) {
