@@ -19,7 +19,7 @@ const args = process.argv.slice(2);
 const flag = (n) => args.includes(n);
 const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
 
-const config = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+const config = JSON.parse(fs.readFileSync(process.env.CONFIG_FILE || path.join(ROOT, 'config.json'), 'utf8'));
 const COMPANY = config.companyId ?? 1871;
 const DAYS_BEFORE = Number(config.daysBefore ?? 14);
 const MAX_SHIFT = Number(config.maxShiftMinutes ?? 120);
@@ -85,6 +85,7 @@ function buildTargets(offers, fromDate, toDate) {
     if (row.enabled === false) continue;
     for (let d = fromDate; d <= toDate; d = addDays(d, 1)) {
       if (weekday(d) !== row.day) continue;
+      if (row.date && row.date !== d) continue;
       const want = toMin(row.time);
       const cands = (byDate.get(d) || [])
         .filter(o => !row.activity || norm(o.activity_name) === norm(row.activity))
@@ -131,6 +132,7 @@ async function fire(client, acct, candidates, packId, openAtServerMs, offsetMs, 
   let done = null;
   let attempts = 0;
   let inFlight = 0;
+  let locked = 0;
   const codesSeen = new Map(); // offerId -> {code: count}
 
   await sleep(openAtServerMs - FIRE_EARLY_MS - serverNow());
@@ -140,8 +142,9 @@ async function fire(client, acct, candidates, packId, openAtServerMs, offsetMs, 
     try {
       if (dryRun) { await sleep(150); return; }
       const r = await client.register(offer.id, packId);
+      if (r.locked) { locked++; return; }
       if (r.booked || r.errorCodes.includes(ERR_ALREADY_BOOKED)) {
-        done ??= { offer, attempts, at: new Date(serverNow()).toISOString(), ms: r.ms };
+        done ??= { offer, attempts, at: new Date(serverNow()).toISOString(), ms: r.ms, afterOpenMs: serverNow() - openAtServerMs };
         return;
       }
       for (const c of r.errorCodes) {
@@ -167,17 +170,18 @@ async function fire(client, acct, candidates, packId, openAtServerMs, offsetMs, 
   };
 
   while (!done && idx < candidates.length && serverNow() < end) {
-    if (inFlight < 4) attempt(candidates[idx]);
     const sinceOpen = serverNow() - openAtServerMs;
-    await sleep(sinceOpen < 3000 ? 100 : 400);
+    // bsport locks a class while it handles one registration, so more parallel requests only block each other
+    if (inFlight < 2) attempt(candidates[idx]);
+    await sleep(sinceOpen < 4000 ? 25 : 400);
     if (dryRun && sinceOpen > 1000) break;
   }
   while (inFlight > 0) await sleep(20);
-  if (done) return done;
+  if (done) return { ...done, locked };
   if (dryRun) return { dry: true, attempts };
   return {
     error: idx >= candidates.length ? 'tutte le lezioni candidate sono piene' : 'tempo scaduto senza conferma',
-    codes: Object.fromEntries(codesSeen), attempts,
+    codes: Object.fromEntries(codesSeen), attempts, locked,
   };
 }
 
@@ -237,12 +241,18 @@ async function handleOpening(group, accounts, dryRun) {
       const shifted = p.res.offer.date_start.slice(11, 16) !== p.t.row.time;
       msg = `✅ ${p.acct.name}: prenotato ${prettyOffer(p.res.offer)}` + (shifted ? ` (l'orario ${p.t.row.time} non c'era: preso il più vicino)` : '');
     } else msg = `❌ ${p.acct.name}: ${wanted} — ${p.res?.error}. Prova a prenotare a mano!`;
-    log(msg, p.res ? JSON.stringify({ attempts: p.res.attempts, codes: p.res.codes, at: p.res.at }) : '');
+    if (p.t.row.test && p.res?.offer && !dryRun) {
+      const b = (await p.client.myUpcomingBookings()).find(x => x.offer === p.res.offer.id);
+      if (b) await p.client.cancelBooking(b.id);
+      msg = `🧪 TEST ${p.acct.name}: prenotato ${b ? 'e subito cancellato ' : '(⚠️ NON cancellato!) '}${prettyOffer(p.res.offer)}`
+        + ` — ${p.res.afterOpenMs} ms dopo l'apertura, ${p.res.attempts} tentativi`;
+    } else if (p.t.row.test) msg = `🧪 TEST ${msg}`;
+    log(msg, p.res ? JSON.stringify({ attempts: p.res.attempts, codes: p.res.codes, at: p.res.at, afterOpenMs: p.res.afterOpenMs, locked: p.res.locked }) : '');
     if (p.quiet) continue;
     if (!dryRun) {
       saveResult({ when: new Date().toISOString(), key: resultKey(p.acct, p.t), account: p.acct.key, wanted, ok, message: msg, attempts: p.res?.attempts ?? 0 });
     }
-    await notify(msg);
+    if (!p.t.row.test) await notify(msg);
   }
 }
 function b2s(b) { return `${b.name} ${b.offer_date_start.slice(0, 10)} ${b.offer_date_start.slice(11, 16)}`; }
@@ -276,9 +286,11 @@ async function main() {
   }
 
   const now = Date.now();
-  if (flag('--dry-run') && process.env.FAKE_OPEN_IN_SEC) {
-    // test only: pretend the first not-yet-open target opens in N seconds
-    const t = targets.find(t => t.candidates[0]?.booking_window_status === 'not_yet_open');
+  if (process.env.FAKE_OPEN_IN_SEC) {
+    // test only: pretend a target opens in N seconds (real bookings only for test rows, which cancel)
+    const t = flag('--dry-run') ? targets.find(t => t.candidates[0]?.booking_window_status === 'not_yet_open')
+      : targets.find(t => t.row.test && t.candidates.length);
+    if (!t) throw new Error('FAKE_OPEN_IN_SEC: no usable target');
     for (const o of t.candidates) o.booking_window_start_datetime = new Date(now + Number(process.env.FAKE_OPEN_IN_SEC) * 1000).toISOString();
     targets.splice(0, targets.length, t);
   }

@@ -37,6 +37,17 @@
         "mamma",
         "papa"
       ]
+    },
+    {
+      "enabled": true,
+      "test": true,
+      "date": "2026-12-17",
+      "day": "thu",
+      "time": "07:30",
+      "activity": "ALLENAMENTO FUNZIONALE",
+      "who": [
+        "mamma"
+      ]
     }
   ]
 }

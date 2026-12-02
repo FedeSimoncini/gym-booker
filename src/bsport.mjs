@@ -90,11 +90,18 @@ export class Bsport {
   /** One booking attempt. Returns { booked, errorCodes, ms }. */
   async register(offerId, packId) {
     const t0 = Date.now();
-    const { data } = await this.req('POST', '/book/v1/offer/user_registration/?check_offer_unicity=true', {
+    let data;
+    try {
+      ({ data } = await this.req('POST', '/book/v1/offer/user_registration/?check_offer_unicity=true', {
       offers: [{ offer_id: offerId, extra_data: { spot_id: null, spot_name: null, booking_for_member: null } }],
       consumer_payment_pack: packId,
       waiting_list: [],
-    }, { timeoutMs: 8000 });
+    }, { timeoutMs: 8000 }));
+    } catch (e) {
+      // bsport locks a class while it processes any registration for it; others get 499 / 85000.
+      if (e.status === 499 || e.data?.error_code === 85000) return { booked: false, locked: true, errorCodes: [], ms: Date.now() - t0 };
+      throw e;
+    }
     const codes = (data.error_codes || []).filter(([id]) => id === offerId).map(([, c]) => c);
     return { booked: (data.offers_booked || []).includes(offerId), errorCodes: codes, raw: data, ms: Date.now() - t0 };
   }

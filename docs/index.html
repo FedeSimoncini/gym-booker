@@ -130,7 +130,8 @@ function render() {
 }
 
 function collect() {
-  config.classes = [...document.querySelectorAll('#rows .row')].map(el => ({
+  config.classes = [...document.querySelectorAll('#rows .row')].map((el, i) => ({
+    ...config.classes[i],
     enabled: el.querySelector('[data-f=enabled]').checked,
     day: el.querySelector('[data-f=day]').value,
     time: el.querySelector('[data-f=time]').value,
