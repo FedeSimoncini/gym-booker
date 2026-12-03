@@ -3,7 +3,7 @@ name: book
 on:
   schedule:
     # Every 30 min. GitHub often starts scheduled runs 5-30 min late, so each run looks
-    # 65 min ahead and waits for the exact second itself; every opening gets ~2 chances.
+    # 65 min ahead and waits for the exact second itself; every opening gets ~2 chances (cron-job.org adds a third).
     - cron: '5,35 * * * *'
   workflow_dispatch:
     inputs:
