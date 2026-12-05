@@ -22,6 +22,19 @@ export class Bsport {
     };
   }
 
+  /** Like req, but retries server errors (5xx), rate limits and network failures: bsport sometimes answers 502 for a moment. */
+  async reqRetry(method, path, body, { tries = 4, ...o } = {}) {
+    for (let i = 1; ; i++) {
+      try { return await this.req(method, path, body, o); }
+      catch (e) {
+        const transient = !e.status || e.status >= 500 || e.status === 429;
+        if (!transient || i >= tries) throw e;
+        console.log(`  ${method} ${path.split('?')[0]} failed (${e.status || e.message}), retry ${i}/${tries - 1}`);
+        await new Promise(r => setTimeout(r, 1000 * 2 ** (i - 1)));
+      }
+    }
+  }
+
   async req(method, path, body, { timeoutMs = 15000 } = {}) {
     const res = await fetch(API + path, {
       method,
@@ -42,11 +55,11 @@ export class Bsport {
   }
 
   async login(email, password) {
-    const { data } = await this.req('POST', '/platform/v1/authentication/signin/with-login/', { email, password });
+    const { data } = await this.reqRetry('POST', '/platform/v1/authentication/signin/with-login/', { email, password });
     if (!data?.token) throw new Error(`Login failed for ${this.label}`);
     this.token = data.token;
-    const me = await this.req('GET', '/customer-data-platform/v1/member/me/');
-    const ms = await this.req('GET', `/customer-data-platform/v1/membership/${this.companyId}/by_company/`);
+    const me = await this.reqRetry('GET', '/customer-data-platform/v1/member/me/');
+    const ms = await this.reqRetry('GET', `/customer-data-platform/v1/membership/${this.companyId}/by_company/`);
     this.me = { ...me.data, memberId: ms.data.id, consumerId: ms.data.consumer };
     return this.me;
   }
@@ -61,7 +74,7 @@ export class Bsport {
     let page = 1;
     for (;;) {
       q.set('page', String(page));
-      const { data } = await this.req('GET', `/book/v1/offer/?${q}`);
+      const { data } = await this.reqRetry('GET', `/book/v1/offer/?${q}`);
       out.push(...(data.results || []));
       if (!data.next_page) break;
       page = data.next_page;

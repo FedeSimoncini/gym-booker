@@ -1,7 +1,8 @@
 // Gym booker: finds the classes in config.json whose booking window opens soon,
 // waits for the exact second, and books them for each chosen account.
 //
-//   node src/booker.mjs              normal run (what GitHub Actions does)
+//   node src/booker.mjs              normal run (what GitHub Actions does). Logs in only around a real opening;
+//                                    other runs decide from config + saved opening times without contacting bsport
 //   node src/booker.mjs --plan       show the next openings, book nothing
 //   node src/booker.mjs --dry-run    full run with waiting, but never sends a booking
 //   node src/booker.mjs --test <offerId> [--account mamma]
@@ -26,6 +27,7 @@ const COMPANY = config.companyId ?? 1871;
 const DAYS_BEFORE = Number(config.daysBefore ?? 14);
 const MAX_SHIFT = Number(config.maxShiftMinutes ?? 120);
 const LOOKAHEAD_MIN = Number(process.env.LOOKAHEAD_MIN ?? config.lookaheadMinutes ?? 65);
+const SCAN_EVERY_H = 12;        // look at bsport's class list (no login) at least this often, to learn real opening times
 const LATE_GRACE_MIN = 10;      // a run that starts a bit after the opening still tries
 const FIRE_EARLY_MS = 400;      // start firing this long before the opening (early tries are harmless)
 const FIRE_FOR_MS = 25_000;     // keep trying this long after the opening
@@ -53,6 +55,33 @@ function prettyOffer(o) {
   const d = o.date_start.slice(0, 10);
   const [, mm, dd] = d.split('-');
   return `${o.activity_name} ${DAY_IT[weekday(d)]} ${dd}/${mm} ore ${o.date_start.slice(11, 16)}`;
+}
+/** UTC ms of a wall-clock time in Rome (DST-aware). */
+function romeMs(ymd, hhmm) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const [h, mi] = hhmm.split(':').map(Number);
+  const guess = Date.UTC(y, m - 1, d, h, mi);
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Rome', hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    .formatToParts(new Date(guess)).map(x => [x.type, x.value]));
+  const shown = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute);
+  return guess - (shown - guess);
+}
+/**
+ * Offline: when the wanted classes should open, from config alone (class time, daysBefore earlier;
+ * +-maxShift because a "closest time" class may be picked instead). No request to bsport.
+ */
+function expectedOpenings(today) {
+  const out = [];
+  for (const row of config.classes || []) {
+    if (row.enabled === false) continue;
+    for (let d = addDays(today, -1); d <= addDays(today, DAYS_BEFORE + 2); d = addDays(d, 1)) {
+      if (weekday(d) !== row.day || (row.date && row.date !== d)) continue;
+      const at = romeMs(addDays(d, -DAYS_BEFORE), row.time);
+      out.push({ from: at - MAX_SHIFT * 60_000, to: at + MAX_SHIFT * 60_000, what: `${row.day} ${d} ${row.time}` });
+    }
+  }
+  return out;
 }
 function openingMs(o) {
   if (o.booking_window_start_datetime) return Date.parse(o.booking_window_start_datetime);
@@ -112,6 +141,23 @@ function saveResult(entry) {
   const s = loadStatus();
   s.results = [entry, ...(s.results || [])].slice(0, 60);
   s.lastResultAt = new Date().toISOString();
+  fs.writeFileSync(STATUS_FILE, JSON.stringify(s, null, 2) + '\n');
+}
+/** Saves the real opening time of every wanted class, so later runs can decide offline. */
+function rememberOpenings(targets) {
+  const s = loadStatus();
+  const seen = new Set();
+  s.openings = [];
+  for (const t of targets) {
+    for (const o of t.candidates) {
+      const at = new Date(openingMs(o)).toISOString();
+      if (Date.parse(at) < Date.now() - 86_400_000 || seen.has(at)) continue;
+      seen.add(at);
+      s.openings.push({ at, what: `${t.row.day} ${t.date} ${o.date_start.slice(11, 16)}` });
+    }
+  }
+  s.openings.sort((a, b) => a.at.localeCompare(b.at));
+  s.scannedAt = new Date().toISOString();
   fs.writeFileSync(STATUS_FILE, JSON.stringify(s, null, 2) + '\n');
 }
 function heartbeatIfStale() {
@@ -268,18 +314,43 @@ function b2s(b) { return `${b.name} ${b.offer_date_start.slice(0, 10)} ${b.offer
 // ---------------------------------------------------------------- main
 async function main() {
   const accounts = accountsFromEnv();
-  const scoutAcct = Object.values(accounts)[0];
-  if (!scoutAcct) throw new Error('No account credentials configured');
-  const scout = new Bsport({ companyId: COMPANY, label: 'scout' });
-  await scout.login(scoutAcct.email, scoutAcct.password);
+  if (!Object.keys(accounts).length) throw new Error('No account credentials configured');
 
   if (flag('--probe')) return probe(accounts[opt('--account') || 'papa']);
   if (opt('--test')) return testBook(Number(opt('--test')), accounts[opt('--account') || 'mamma']);
 
   const today = romeToday();
   const horizon = Math.max(DAYS_BEFORE, 14) + 3;
-  const offers = await scout.offers(today, addDays(today, horizon));
+  const realRun = !flag('--plan') && !process.env.FAKE_OPEN_IN_SEC;
+
+  // 1) Offline check: most runs stop here without contacting bsport at all.
+  //    Windows come from config, plus the real opening times remembered from the last class-list scan
+  //    (some classes open 10 or 15 days before instead of daysBefore).
+  const status = loadStatus();
+  const t0 = Date.now();
+  const near = (from, to) => to >= t0 - LATE_GRACE_MIN * 60_000 && from <= t0 + LOOKAHEAD_MIN * 60_000;
+  const soon = [
+    ...expectedOpenings(today).filter(w => near(w.from, w.to)).map(w => `${w.what} (from config)`),
+    ...(status.openings || []).filter(o => near(Date.parse(o.at), Date.parse(o.at))).map(o => `${o.what} (from last scan)`),
+  ];
+  const scanStale = !status.scannedAt || t0 - Date.parse(status.scannedAt) > SCAN_EVERY_H * 3_600_000;
+  if (realRun && !soon.length && !scanStale) {
+    log(`nothing opens in the next ${LOOKAHEAD_MIN} min (checked offline, no request to bsport)`);
+    heartbeatIfStale();
+    return;
+  }
+  if (realRun) log(soon.length ? `possible opening soon: ${soon.join(', ')}` : `refreshing opening times (last scan ${status.scannedAt || 'never'})`);
+
+  // 2) Class list, without logging in (bsport shows it publicly).
+  let offers;
+  try {
+    offers = await new Bsport({ companyId: COMPANY, label: 'public' }).offers(today, addDays(today, horizon));
+  } catch (e) {
+    if (realRun && !soon.length) { log(`! class list not available right now (${e.message}); nothing due, will retry next run`); return; }
+    throw e;
+  }
   const targets = buildTargets(offers, today, addDays(today, horizon));
+  if (realRun) rememberOpenings(targets);
 
   if (flag('--plan')) {
     log(`${offers.length} classes found between ${today} and ${addDays(today, horizon)}`);
